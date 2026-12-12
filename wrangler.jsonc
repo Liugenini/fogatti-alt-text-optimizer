@@ -9,7 +9,7 @@
   "upload_source_maps": true,
   "vars": {
     "SHOPIFY_APP_URL": "https://fogatti-alt-text-optimizer.xuxiaomingfz.workers.dev",
-    "SCOPES": "read_files,write_files",
+    "SCOPES": "read_files,write_files,read_products",
     "DEEPSEEK_MODEL": "deepseek-flash",
     "ALT_TEXT_PUBLISH_STORE": "fogatti-alt-text-test.myshopify.com,fogattiliving.myshopify.com"
   },

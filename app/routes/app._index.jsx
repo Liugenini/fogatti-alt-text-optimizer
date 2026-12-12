@@ -1,19 +1,22 @@
 /* eslint-disable react/prop-types */
 /* global process */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useFetcher, useLoaderData } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import {
-  generateAltTextDraft,
-  isAltTextLengthValid,
-} from "../lib/deepseek.server";
+import { generateAltTextDraft } from "../lib/deepseek.server";
+import { isAltTextLengthValid } from "../lib/alt-text-validation";
 import { recognizeFogattiProduct } from "../lib/product-recognition.server";
+import { attachProductContext } from "../lib/product-context.server";
+import { addSafeProductNameToDraft, correctedPublicRecognition, safeProductName, SAFE_PRODUCT_NAMES } from "../lib/product-name";
+import { evaluateDraft, flagDuplicateDrafts, IMAGE_TYPES } from "../lib/review";
+import { ignoreImage, listIgnoredImages, restoreIgnoredImage } from "../lib/ignored-images.server";
+import { collectPublishableDrafts } from "../lib/batch-publishing";
 import {
   assertPublishStoreAllowed,
   isPublishStoreAllowed,
 } from "../lib/publishing.server";
 import {
-  getRecommendedSeoKeyword,
+  keywordCandidates,
   selectSeoKeyword,
 } from "../lib/seo-keywords";
 import { authenticate } from "../shopify.server";
@@ -101,13 +104,16 @@ function normalizeImage(node) {
     url: node.image?.url || node.originalSource?.url || "",
     altText: node.alt || "",
     status: node.fileStatus,
+    product: node.product || null,
+    productMatch: node.productMatch || "unknown",
   };
 }
 
-async function loadMissingAltImages(admin, limit = IMAGE_BATCH_SIZE) {
+async function loadMissingAltImages(admin, limit = IMAGE_BATCH_SIZE, ignoredIds = new Set()) {
   const images = [];
   let after = null;
   let skippedExisting = 0;
+  let skippedIgnored = 0;
 
   for (
     let page = 0;
@@ -125,6 +131,10 @@ async function loadMissingAltImages(admin, limit = IMAGE_BATCH_SIZE) {
         skippedExisting += 1;
         continue;
       }
+      if (ignoredIds.has(node.id)) {
+        skippedIgnored += 1;
+        continue;
+      }
       images.push(node);
       if (images.length === limit) break;
     }
@@ -134,7 +144,13 @@ async function loadMissingAltImages(admin, limit = IMAGE_BATCH_SIZE) {
     if (!after) break;
   }
 
-  return { images, skippedExisting };
+  return { images, skippedExisting, skippedIgnored };
+}
+
+async function loadActiveImages(admin, context, shop) {
+  const ignored = await listIgnoredImages(context, shop);
+  const result = await loadMissingAltImages(admin, IMAGE_BATCH_SIZE, new Set(ignored.map((entry) => entry.imageId)));
+  return { ...result, ignored };
 }
 
 function parseBatchObject(value, label) {
@@ -177,30 +193,49 @@ async function readGraphqlResponse(response, operationName) {
   return payload.data;
 }
 
-export const loader = async ({ request }) => {
+export const loader = async ({ request, context }) => {
   const { admin, session } = await authenticate.admin(request);
-  const { images, skippedExisting } = await loadMissingAltImages(admin);
+  const { images, skippedExisting, skippedIgnored, ignored } = await loadActiveImages(admin, context, session.shop);
+  const contextualImages = await attachProductContext(admin, images);
   const allowedPublishStore =
     process.env.ALT_TEXT_PUBLISH_STORE?.trim().toLowerCase() || "";
 
   return {
-    images: images.map(normalizeImage),
+    images: contextualImages.map(normalizeImage),
     skippedExisting,
+    skippedIgnored,
+    ignored,
     shopDomain: session.shop,
     publishEnabled: isPublishStoreAllowed(session.shop, allowedPublishStore),
   };
 };
 
-export const action = async ({ request }) => {
+export const action = async ({ request, context }) => {
   const { admin, session } = await authenticate.admin(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") || "");
   const imageId = String(formData.get("imageId") || "");
 
   try {
+    if (intent === "ignore-image" || intent === "restore-image") {
+      if (!imageId.startsWith("gid://shopify/MediaImage/")) {
+        return { operation: intent, error: "图片 ID 无效。" };
+      }
+      if (intent === "restore-image") {
+        await restoreIgnoredImage(context, session.shop, imageId);
+        return { operation: intent, restored: true };
+      }
+      const response = await admin.graphql(IMAGE_FOR_DRAFT_QUERY, { variables: { id: imageId } });
+      const data = await readGraphqlResponse(response, "读取待忽略图片");
+      const image = data.node;
+      if (!image?.id) return { operation: intent, error: "图片不存在。" };
+      await ignoreImage(context, session.shop, imageId, filenameFromUrl(image.originalSource?.url, image.image?.url));
+      return { operation: intent, ignored: true };
+    }
     if (intent === "recognize-products") {
-      const { images } = await loadMissingAltImages(admin);
-      const readyImages = images.filter(
+      const { images } = await loadActiveImages(admin, context, session.shop);
+      const contextualImages = await attachProductContext(admin, images);
+      const readyImages = contextualImages.filter(
         (image) => image.fileStatus === "READY",
       );
 
@@ -214,6 +249,20 @@ export const action = async ({ request }) => {
           }
 
           try {
+            if (image.product) {
+              return { imageId: image.id, recognition: {
+                productFamily: image.product.family,
+                exactModel: image.product.title,
+                confidence: "high",
+                safeProductLabel: image.product.title,
+                visibleEvidence: "Shopify 商品媒体关联",
+                needsReview: Boolean(image.product.variantAmbiguous),
+                source: "shopify",
+              } };
+            }
+            if (image.productMatch !== "none") {
+              return { imageId: image.id, error: "商品媒体关系未能唯一确认，请人工审核。" };
+            }
             return {
               imageId: image.id,
               recognition: await recognizeFogattiProduct({ imageUrl }),
@@ -237,8 +286,10 @@ export const action = async ({ request }) => {
         formData.get("recognitions"),
         "批量识别结果",
       );
-      const { images } = await loadMissingAltImages(admin);
-      const readyImages = images.filter(
+      const corrections = parseBatchObject(formData.get("corrections") || "{}", "产品类别更正");
+      const { images } = await loadActiveImages(admin, context, session.shop);
+      const contextualImages = await attachProductContext(admin, images);
+      const readyImages = contextualImages.filter(
         (image) => image.fileStatus === "READY",
       );
 
@@ -251,33 +302,35 @@ export const action = async ({ request }) => {
             return { imageId: image.id, error: "Shopify 暂未提供图片 URL。" };
           }
 
-          const recognition = recognitions[image.id];
-          if (!recognition) {
+          const manualRecognition = !image.product && image.productMatch === "none" ? correctedPublicRecognition(corrections[image.id]) : null;
+          const recognition = image.product ? null : manualRecognition || recognitions[image.id];
+          if (!image.product && !recognition) {
             return {
               imageId: image.id,
               error: "缺少产品识别结果，请重新一键识别。",
             };
           }
 
-          const productName = recognition.needsReview
-            ? ""
-            : String(
-                recognition.exactModel || recognition.safeProductLabel || "",
-              ).slice(0, 160);
-          const keyword = getRecommendedSeoKeyword(recognition.productFamily);
+          const productName = safeProductName(image.product, recognition).slice(0, 160);
+          const candidates = keywordCandidates({ product: image.product, productFamily: recognition?.productFamily }).slice(0, 8).map((entry) => entry.keyword);
 
           try {
             const draft = await generateAltTextDraft({
               imageUrl,
-              keyword,
+              keywordCandidates: candidates,
               productName,
               currentAltText: "",
+              productContext: image.product,
+              manualProductFamily: manualRecognition?.productFamily || "",
             });
+            const review = evaluateDraft({ image, draft: { ...draft, recognition, manualProductFamily: manualRecognition?.productFamily } });
             return {
               imageId: image.id,
               ...draft,
-              keywordUsed: keyword,
+              keywordUsed: draft.selectedKeyword,
               productName,
+              manualProductFamily: manualRecognition?.productFamily || "",
+              review,
             };
           } catch (error) {
             return { imageId: image.id, error: error.message };
@@ -285,9 +338,15 @@ export const action = async ({ request }) => {
         },
       );
 
+      const checkedResults = flagDuplicateDrafts(results).map((result, index, all) => {
+        const image = readyImages[index];
+        const previousImage = readyImages[index - 1];
+        const repeatedKeyword = Boolean(result.selectedKeyword && result.selectedKeyword === all[index - 1]?.selectedKeyword && image.product?.id && image.product.id === previousImage?.product?.id);
+        return { ...result, review: result.altText ? evaluateDraft({ image, draft: result, duplicate: result.duplicate, repeatedKeyword }) : null };
+      });
       return {
         operation: intent,
-        results,
+        results: checkedResults,
         generatedCount: results.filter((result) => result.altText).length,
         failedCount: results.filter((result) => result.error).length,
       };
@@ -299,7 +358,7 @@ export const action = async ({ request }) => {
         process.env.ALT_TEXT_PUBLISH_STORE,
       );
       const drafts = parseBatchObject(formData.get("drafts"), "批量草稿");
-      const { images } = await loadMissingAltImages(admin);
+      const { images } = await loadActiveImages(admin, context, session.shop);
       const eligibleIds = new Set(
         images
           .filter((image) => image.fileStatus === "READY")
@@ -344,6 +403,10 @@ export const action = async ({ request }) => {
     if (!imageId.startsWith("gid://shopify/MediaImage/")) {
       return { operation: intent, error: "图片 ID 无效。" };
     }
+    const ignored = await listIgnoredImages(context, session.shop);
+    if (ignored.some((entry) => entry.imageId === imageId)) {
+      return { operation: intent, error: "这张图片已设为无需 Alt Text，请先恢复。" };
+    }
 
     const response = await admin.graphql(IMAGE_FOR_DRAFT_QUERY, {
       variables: { id: imageId },
@@ -356,12 +419,15 @@ export const action = async ({ request }) => {
     }
 
     if (intent === "generate-draft") {
+      const [contextualImage] = await attachProductContext(admin, [image]);
+      const manualRecognition = !contextualImage.product && contextualImage.productMatch === "none" ? correctedPublicRecognition(String(formData.get("manualProductFamily") || "")) : null;
       const keyword = String(formData.get("keyword") || "")
         .trim()
         .slice(0, 100);
-      const productName = String(formData.get("productName") || "")
+      const productName = (manualRecognition?.safeProductLabel || contextualImage.product?.title || String(formData.get("productName") || "") || safeProductName(null, { productFamily: formData.get("productFamily") }))
         .trim()
         .slice(0, 160);
+      const productFamily = manualRecognition?.productFamily || (Object.hasOwn(SAFE_PRODUCT_NAMES, String(formData.get("productFamily") || "")) ? String(formData.get("productFamily")) : "");
       const imageUrl = image.image?.url || image.originalSource?.url;
       if (!imageUrl) {
         return { operation: intent, error: "Shopify 暂未提供这张图片的 URL。" };
@@ -370,13 +436,27 @@ export const action = async ({ request }) => {
       const draft = await generateAltTextDraft({
         imageUrl,
         keyword,
+        keywordCandidates: keywordCandidates({ product: contextualImage.product, productFamily }).slice(0, 8).map((entry) => entry.keyword),
         productName,
         currentAltText: image.alt || "",
+        productContext: contextualImage.product,
+        manualProductFamily: manualRecognition?.productFamily || "",
       });
-      return { operation: intent, ...draft, keywordUsed: keyword };
+      return { operation: intent, ...draft, keywordUsed: draft.selectedKeyword, manualProductFamily: manualRecognition?.productFamily || "", review: evaluateDraft({ image: contextualImage, draft: { ...draft, manualProductFamily: manualRecognition?.productFamily } }) };
     }
 
     if (intent === "recognize-product") {
+      const [contextualImage] = await attachProductContext(admin, [image]);
+      if (contextualImage.product) return { operation: intent, recognition: {
+        productFamily: contextualImage.product.family,
+        exactModel: contextualImage.product.title,
+        confidence: "high",
+        safeProductLabel: contextualImage.product.title,
+        visibleEvidence: "Shopify 商品媒体关联",
+        needsReview: Boolean(contextualImage.product.variantAmbiguous),
+        source: "shopify",
+      } };
+      if (contextualImage.productMatch !== "none") return { operation: intent, error: "商品媒体关系未能唯一确认，请人工审核。" };
       const imageUrl = image.image?.url || image.originalSource?.url;
       if (!imageUrl) {
         return { operation: intent, error: "Shopify 暂未提供这张图片的 URL。" };
@@ -464,14 +544,30 @@ function ImageCard({
   batchResult,
   batchDraftResult,
   batchPublishResult,
+  batchDraftEdited,
+  approvedForBatch,
+  manualProductFamily,
+  isBatchGenerating,
+  onDraftEdit,
+  onToggleBatchApproval,
+  onProductCorrection,
 }) {
   const fetcher = useFetcher();
+  const ignoreFetcher = useFetcher();
+  const handledDraftResponse = useRef(null);
   const [keyword, setKeyword] = useState("");
   const [draft, setDraft] = useState("");
   const [draftLoaded, setDraftLoaded] = useState(false);
   const [currentAltText, setCurrentAltText] = useState(image.altText);
-  const [recognition, setRecognition] = useState(null);
-  const [confirmedProductName, setConfirmedProductName] = useState("");
+  const [recognition, setRecognition] = useState(image.product ? {
+    productFamily: image.product.family,
+    exactModel: image.product.title,
+    safeProductLabel: image.product.title,
+    confidence: "high",
+    needsReview: Boolean(image.product.variantAmbiguous),
+    source: "shopify",
+  } : null);
+  const [confirmedProductName, setConfirmedProductName] = useState(image.product?.title || "");
   const draftStorageKey = useMemo(
     () => `fogatti-alt-text-draft:${shopDomain}:${image.id}`,
     [image.id, shopDomain],
@@ -483,9 +579,11 @@ function ImageCard({
     fetcher.state !== "idle" && submittedIntent === "generate-draft";
   const isPublishing =
     fetcher.state !== "idle" && submittedIntent === "publish-alt";
-  const recommendedKeyword = confirmedProductName
-    ? getRecommendedSeoKeyword(recognition?.productFamily)
-    : "";
+  const isIgnoring = ignoreFetcher.state !== "idle";
+  const [singleDraftInvalidated, setSingleDraftInvalidated] = useState(false);
+  const effectiveRecognition = correctedPublicRecognition(manualProductFamily) || recognition;
+  const recommendedKeyword = keywordCandidates({ product: image.product, productFamily: effectiveRecognition?.productFamily })[0]?.keyword || "";
+  const review = batchDraftResult?.review || (!singleDraftInvalidated && fetcher.data?.operation === "generate-draft" ? fetcher.data.review : null);
 
   useEffect(() => {
     try {
@@ -517,28 +615,29 @@ function ImageCard({
       fetcher.data.recognition
     ) {
       setRecognition(fetcher.data.recognition);
-      setConfirmedProductName("");
+      setConfirmedProductName(safeProductName(image.product, correctedPublicRecognition(manualProductFamily) || fetcher.data.recognition));
     }
-    if (fetcher.data?.operation === "generate-draft" && fetcher.data.altText) {
+    if (fetcher.data?.operation === "generate-draft" && fetcher.data.altText && handledDraftResponse.current !== fetcher.data) {
+      handledDraftResponse.current = fetcher.data;
       setDraft(fetcher.data.altText);
+      setSingleDraftInvalidated(false);
+      if (batchDraftResult?.altText) onDraftEdit(image.id, fetcher.data.altText);
     }
     if (fetcher.data?.operation === "publish-alt" && fetcher.data.published) {
       setCurrentAltText(fetcher.data.altText);
       setDraft("");
     }
-  }, [fetcher.data]);
+  }, [fetcher.data, image.product, image.id, batchDraftResult?.altText, manualProductFamily, onDraftEdit]);
 
   useEffect(() => {
     if (!batchResult?.recognition) return;
     setRecognition(batchResult.recognition);
-    setConfirmedProductName(
-      batchResult.recognition.needsReview
-        ? ""
-        : batchResult.recognition.exactModel ||
-            batchResult.recognition.safeProductLabel ||
-            "",
-    );
-  }, [batchResult]);
+    setConfirmedProductName(safeProductName(image.product, correctedPublicRecognition(manualProductFamily) || batchResult.recognition));
+  }, [batchResult, image.product, manualProductFamily]);
+
+  useEffect(() => {
+    if (manualProductFamily) setConfirmedProductName(SAFE_PRODUCT_NAMES[manualProductFamily] || "");
+  }, [manualProductFamily]);
 
   useEffect(() => {
     if (batchDraftResult?.altText) setDraft(batchDraftResult.altText);
@@ -558,14 +657,18 @@ function ImageCard({
         imageId: image.id,
         keyword: effectiveKeyword,
         productName: confirmedProductName,
+        productFamily: effectiveRecognition?.productFamily || "",
+        manualProductFamily: manualProductFamily || "",
       },
       { method: "POST" },
     );
   };
 
   const recognizeProduct = () => {
-    setRecognition(null);
-    setConfirmedProductName("");
+    if (!image.product && !manualProductFamily) {
+      setRecognition(null);
+      setConfirmedProductName("");
+    }
     fetcher.submit(
       { intent: "recognize-product", imageId: image.id },
       { method: "POST" },
@@ -585,6 +688,19 @@ function ImageCard({
       { intent: "publish-alt", imageId: image.id, altText },
       { method: "POST" },
     );
+  };
+
+  const editDraft = (value) => {
+    setDraft(value);
+    if (batchDraftResult?.altText) onDraftEdit(image.id, value);
+  };
+
+  const correctProductFamily = (family) => {
+    onProductCorrection(image.id, family);
+    setConfirmedProductName(safeProductName(image.product, correctedPublicRecognition(family) || recognition));
+    setKeyword("");
+    setDraft("");
+    setSingleDraftInvalidated(true);
   };
 
   return (
@@ -614,6 +730,10 @@ function ImageCard({
             {confirmedProductName ? (
               <s-badge tone="success">{confirmedProductName}</s-badge>
             ) : null}
+            <s-badge tone={image.product ? "success" : "warning"}>
+              {image.product ? "Shopify 商品关联" : image.productMatch === "none" ? "公共图片" : "商品关系待确认"}
+            </s-badge>
+            {review ? <s-badge tone={review.tier === "auto" ? "success" : "warning"}>{review.tier === "auto" ? "可自动通过" : review.tier === "flagged" ? "生成后标记" : "必须审核"}</s-badge> : null}
           </s-stack>
 
           <s-box padding="base" background="subdued" borderRadius="base">
@@ -622,6 +742,7 @@ function ImageCard({
               <s-paragraph>{currentAltText || "未设置"}</s-paragraph>
             </s-stack>
           </s-box>
+          {image.product ? <s-box padding="base" background="subdued" borderRadius="base"><s-stack direction="block" gap="small"><s-text>商品：{image.product.title}</s-text><s-text color="subdued">SKU：{image.product.sku || "未确定"} · 类型：{image.product.productType || "未设置"} · 页面：/products/{image.product.handle}</s-text></s-stack></s-box> : null}
         </s-stack>
 
         <s-stack direction="block" gap="base">
@@ -634,16 +755,16 @@ function ImageCard({
               }
               {...(isRecognizing ? { loading: true } : {})}
             >
-              识别产品
+              {image.product ? "核对商品" : "识别产品"}
             </s-button>
 
-            {recognition?.safeProductLabel ? (
-              <s-badge tone={recognition.needsReview ? "warning" : "info"}>
-                {recognition.safeProductLabel}
+            {effectiveRecognition?.safeProductLabel ? (
+              <s-badge tone={effectiveRecognition.needsReview ? "warning" : "info"}>
+                {effectiveRecognition.safeProductLabel}
               </s-badge>
             ) : null}
 
-            {recognition?.safeProductLabel && !confirmedProductName ? (
+            {!manualProductFamily && recognition?.exactModel && recognition.exactModel !== confirmedProductName ? (
               <s-button
                 variant="primary"
                 onClick={() =>
@@ -657,13 +778,28 @@ function ImageCard({
             ) : null}
           </s-stack>
 
+          {!image.product && image.productMatch === "none" ? (
+            <s-select
+              label="修正产品类别"
+              value={manualProductFamily || ""}
+              disabled={isGenerating || isBatchGenerating}
+              onInput={(event) => correctProductFamily(event.currentTarget.value)}
+            >
+              <s-option value="">使用图片识别结果</s-option>
+              {Object.entries(SAFE_PRODUCT_NAMES).map(([family, name]) => (
+                <s-option key={family} value={family}>{name}</s-option>
+              ))}
+            </s-select>
+          ) : null}
+          {manualProductFamily ? <s-banner tone="info">已按人工选择的产品类别处理。旧草稿已清空，请重新生成。</s-banner> : null}
+
           {recognition && !recognition.safeProductLabel ? (
             <s-banner tone="warning">未能确认产品</s-banner>
           ) : null}
 
           <s-grid gridTemplateColumns="1fr auto" gap="base" alignItems="end">
             <s-text-field
-              label="SEO 关键词"
+              label="SEO 关键词（不更改产品类别）"
               value={keyword}
               maxLength={100}
               placeholder={recommendedKeyword || "可选"}
@@ -687,6 +823,8 @@ function ImageCard({
               <s-badge tone="info">{recommendedKeyword}</s-badge>
             </s-stack>
           ) : null}
+          {(batchDraftResult?.imageType || (!singleDraftInvalidated && fetcher.data?.imageType)) ? <s-badge tone="info">图片用途：{IMAGE_TYPES[batchDraftResult?.imageType || fetcher.data?.imageType] || "待确认"}</s-badge> : null}
+          {review?.reasons?.length ? <s-banner tone="warning">{review.reasons.join("；")}</s-banner> : null}
 
           {fetcher.data?.error ? (
             <s-banner tone="critical">{fetcher.data.error}</s-banner>
@@ -696,7 +834,7 @@ function ImageCard({
               批量识别失败：{batchResult.error}
             </s-banner>
           ) : null}
-          {fetcher.data?.operation === "generate-draft" &&
+          {!singleDraftInvalidated && fetcher.data?.operation === "generate-draft" &&
           fetcher.data.altText ? (
             <s-banner tone={fetcher.data.keywordApplied ? "success" : "info"}>
               {fetcher.data.keywordApplied
@@ -716,12 +854,14 @@ function ImageCard({
             rows={4}
             maxLength={512}
             placeholder="生成或输入 Alt Text"
-            onInput={(event) => setDraft(event.currentTarget.value)}
+            onInput={(event) => editDraft(event.currentTarget.value)}
           />
 
           <s-stack direction="inline" gap="base" alignItems="center">
             <s-text color="subdued">{draft.length}/512</s-text>
-            <s-button variant="tertiary" onClick={() => setDraft("")}>
+            {confirmedProductName ? <s-button variant="tertiary" onClick={() => editDraft(addSafeProductNameToDraft(draft, confirmedProductName, effectiveRecognition?.productFamily || image.product?.family))}>采用安全产品名称</s-button> : null}
+            <s-button variant="tertiary" onClick={() => editDraft(draft.replace(/\b(?:InstaCool|InstaShower|InstaHeat|HybridShower)\s+(?:Ultra|Max|Pro|Plus|Go|\d+(?:\s+Plus|\s+Pro)?)\b/gi, "").replace(/\s+/g, " ").trim())}>删除疑似型号</s-button>
+            <s-button variant="tertiary" onClick={() => editDraft("")}>
               清除
             </s-button>
             <s-button
@@ -740,7 +880,31 @@ function ImageCard({
             >
               发布到店铺
             </s-button>
+            <s-button
+              variant="tertiary"
+              disabled={isIgnoring || isPublishing || isGenerating || isRecognizing}
+              {...(isIgnoring ? { loading: true } : {})}
+              onClick={() => ignoreFetcher.submit({ intent: "ignore-image", imageId: image.id }, { method: "POST" })}
+            >
+              无需 Alt Text · 移出队列
+            </s-button>
           </s-stack>
+          {batchDraftResult?.altText ? (
+            <s-stack direction="inline" gap="small" alignItems="center">
+              {batchDraftResult.review?.tier === "auto" && !batchDraftEdited ? (
+                <s-badge tone="success">已加入批量发布</s-badge>
+              ) : (
+                <s-button
+                  variant={approvedForBatch ? "secondary" : "primary"}
+                  disabled={!isAltTextLengthValid(draft) || isPublishing || isGenerating}
+                  onClick={() => onToggleBatchApproval(image.id)}
+                >
+                  {approvedForBatch ? "取消批量发布" : "审核无误，加入批量发布"}
+                </s-button>
+              )}
+            </s-stack>
+          ) : null}
+          {ignoreFetcher.data?.error ? <s-banner tone="critical">{ignoreFetcher.data.error}</s-banner> : null}
         </s-stack>
       </s-grid>
     </s-section>
@@ -748,15 +912,73 @@ function ImageCard({
 }
 
 export default function Index() {
-  const { images, publishEnabled, shopDomain, skippedExisting } =
+  const { images, publishEnabled, shopDomain, skippedExisting, skippedIgnored, ignored } =
     useLoaderData();
   const recognizeFetcher = useFetcher();
   const generateFetcher = useFetcher();
   const publishFetcher = useFetcher();
+  const restoreFetcher = useFetcher();
   const [search, setSearch] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const [showIgnored, setShowIgnored] = useState(false);
   const [batchResults, setBatchResults] = useState(new Map());
   const [batchDrafts, setBatchDrafts] = useState(new Map());
   const [batchPublished, setBatchPublished] = useState(new Map());
+  const [draftOverrides, setDraftOverrides] = useState(new Map());
+  const [approvedDraftIds, setApprovedDraftIds] = useState(new Set());
+  const [productCorrections, setProductCorrections] = useState(new Map());
+
+  useEffect(() => {
+    const restored = new Map();
+    for (const image of images) {
+      if (image.product || image.productMatch !== "none") continue;
+      try {
+        const family = window.localStorage.getItem(`fogatti-product-family:${shopDomain}:${image.id}`);
+        if (correctedPublicRecognition(family)) restored.set(image.id, family);
+      } catch {
+        // Manual corrections remain available in memory if storage is blocked.
+      }
+    }
+    setProductCorrections(restored);
+  }, [images, shopDomain]);
+
+  const onProductCorrection = useCallback((imageId, family) => {
+    const correctedFamily = correctedPublicRecognition(family) ? family : "";
+    setProductCorrections((previous) => {
+      const next = new Map(previous);
+      if (correctedFamily) next.set(imageId, correctedFamily);
+      else next.delete(imageId);
+      return next;
+    });
+    try {
+      const key = `fogatti-product-family:${shopDomain}:${imageId}`;
+      if (correctedFamily) window.localStorage.setItem(key, correctedFamily);
+      else window.localStorage.removeItem(key);
+    } catch {
+      // Keep the correction in memory when storage is blocked.
+    }
+    setBatchDrafts((previous) => { const next = new Map(previous); next.delete(imageId); return next; });
+    setDraftOverrides((previous) => { const next = new Map(previous); next.delete(imageId); return next; });
+    setApprovedDraftIds((previous) => { const next = new Set(previous); next.delete(imageId); return next; });
+  }, [shopDomain]);
+
+  const onDraftEdit = useCallback((imageId, value) => {
+    setDraftOverrides((previous) => new Map(previous).set(imageId, value));
+    setApprovedDraftIds((previous) => {
+      const next = new Set(previous);
+      next.delete(imageId);
+      return next;
+    });
+  }, []);
+
+  const onToggleBatchApproval = useCallback((imageId) => {
+    setApprovedDraftIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(imageId)) next.delete(imageId);
+      else next.add(imageId);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (recognizeFetcher.data?.operation !== "recognize-products") return;
@@ -770,6 +992,8 @@ export default function Index() {
     );
     setBatchDrafts(new Map());
     setBatchPublished(new Map());
+    setDraftOverrides(new Map());
+    setApprovedDraftIds(new Set());
   }, [recognizeFetcher.data]);
 
   useEffect(() => {
@@ -783,6 +1007,8 @@ export default function Index() {
       ),
     );
     setBatchPublished(new Map());
+    setDraftOverrides(new Map());
+    setApprovedDraftIds(new Set());
   }, [generateFetcher.data]);
 
   useEffect(() => {
@@ -804,25 +1030,40 @@ export default function Index() {
     isBatchRecognizing || isBatchGenerating || isBatchPublishing;
   const filteredImages = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
-    if (!query) return images;
-    return images.filter((image) =>
-      `${image.filename} ${image.altText}`.toLocaleLowerCase().includes(query),
-    );
-  }, [images, search]);
+    return images.filter((image) => {
+      if (!showAll && batchDrafts.size && batchDrafts.get(image.id)?.review?.tier === "auto") return false;
+      return !query || `${image.filename} ${image.altText} ${image.product?.title || ""}`.toLocaleLowerCase().includes(query);
+    });
+  }, [images, search, batchDrafts, showAll]);
 
   const missingAltCount = images.length;
   const readyCount = images.filter((image) => image.status === "READY").length;
-  const recognizedCount = [...batchResults.values()].filter(
-    (result) => result.recognition,
-  ).length;
-  const draftCount = [...batchDrafts.values()].filter(
-    (result) => result.altText,
-  ).length;
+  const recognizedCount = new Set([
+    ...[...batchResults.entries()].filter(([, result]) => result.recognition).map(([imageId]) => imageId),
+    ...productCorrections.keys(),
+  ]).size;
+  const publishableDrafts = collectPublishableDrafts({ images, results: batchDrafts, overrides: draftOverrides, approvedIds: approvedDraftIds });
+  const draftCount = publishableDrafts.length;
+  const generatedCount = [...batchDrafts.values()].filter((result) => result.altText).length;
+  const reviewableDrafts = [...batchDrafts.entries()]
+    .map(([imageId, result]) => ({
+      imageId,
+      result,
+      altText: String(draftOverrides.has(imageId) ? draftOverrides.get(imageId) : result.altText || "").trim(),
+    }))
+    .filter(({ imageId, result, altText }) =>
+      images.some((image) => image.id === imageId && image.status === "READY") &&
+      (result.review?.tier !== "auto" || draftOverrides.has(imageId)) &&
+      isAltTextLengthValid(altText) &&
+      !approvedDraftIds.has(imageId),
+    );
 
   const startBatchRecognition = () => {
     setBatchResults(new Map());
     setBatchDrafts(new Map());
     setBatchPublished(new Map());
+    setDraftOverrides(new Map());
+    setApprovedDraftIds(new Set());
     recognizeFetcher.submit(
       { intent: "recognize-products" },
       { method: "POST" },
@@ -836,22 +1077,27 @@ export default function Index() {
         .map(([imageId, result]) => [imageId, result.recognition]),
     );
     generateFetcher.submit(
-      { intent: "generate-drafts", recognitions: JSON.stringify(recognitions) },
+      { intent: "generate-drafts", recognitions: JSON.stringify(recognitions), corrections: JSON.stringify(Object.fromEntries(productCorrections)) },
       { method: "POST" },
     );
   };
 
+  const approveReviewableDrafts = () => {
+    if (!reviewableDrafts.length) return;
+    const list = reviewableDrafts.map(({ imageId, result, altText }) =>
+      `${images.find((image) => image.id === imageId)?.filename || imageId}\n${altText}\n${result.review?.reasons?.join("；") || "人工修改的草稿"}`,
+    ).join("\n\n");
+    if (!window.confirm(`请核对以下 ${reviewableDrafts.length} 条草稿。确认后会加入批量发布清单，尚不会写入 Shopify。\n\n${list}\n\n确认已审核这些草稿吗？`)) return;
+    setApprovedDraftIds((previous) => new Set([...previous, ...reviewableDrafts.map(({ imageId }) => imageId)]));
+  };
+
   const startBatchPublish = () => {
-    const drafts = Object.fromEntries(
-      [...batchDrafts.entries()]
-        .filter(([, result]) => result.altText)
-        .map(([imageId, result]) => [imageId, result.altText]),
-    );
+    const drafts = Object.fromEntries(publishableDrafts.map(({ imageId, altText }) => [imageId, altText]));
     const count = Object.keys(drafts).length;
     if (!count) return;
     if (
       !window.confirm(
-        `即将把 ${count} 张图片的 Alt Text 发布到 ${shopDomain}。\n\n已有 Alt Text 的图片不会被修改。确认发布吗？`,
+        `发布前变更清单（${count} 张）：\n\n${publishableDrafts.map(({ imageId, altText, manuallyApproved }) => `${images.find((image) => image.id === imageId)?.filename || imageId} [${manuallyApproved ? "人工审核" : "自动通过"}]: ${altText}`).join("\n")}\n\n确认发布到 ${shopDomain} 吗？`,
       )
     ) {
       return;
@@ -899,12 +1145,18 @@ export default function Index() {
             <s-heading>{readyCount}</s-heading>
           </s-stack>
         </s-section>
+        <s-section>
+          <s-stack direction="block" gap="small">
+            <s-text color="subdued">已设为无需 Alt Text</s-text>
+            <s-heading>{ignored.length}</s-heading>
+          </s-stack>
+        </s-section>
       </s-grid>
 
       <s-section heading="图片队列">
         <s-stack direction="block" gap="base">
           <s-grid
-            gridTemplateColumns="minmax(240px, 1fr) auto auto auto"
+            gridTemplateColumns="minmax(240px, 1fr) auto"
             gap="base"
             alignItems="end"
           >
@@ -915,6 +1167,9 @@ export default function Index() {
               value={search}
               onInput={(event) => setSearch(event.currentTarget.value)}
             />
+            <s-button variant="tertiary" onClick={() => setShowAll(!showAll)}>{showAll ? "只看异常" : "显示全部"}</s-button>
+          </s-grid>
+          <s-stack direction="inline" gap="small" alignItems="center">
             <s-button
               variant="primary"
               disabled={isBatchBusy || readyCount === 0}
@@ -932,15 +1187,29 @@ export default function Index() {
               一键生成 Alt Text
             </s-button>
             <s-button
+              variant="secondary"
+              disabled={isBatchBusy || reviewableDrafts.length === 0}
+              onClick={approveReviewableDrafts}
+            >
+              批量确认草稿{reviewableDrafts.length ? `（${reviewableDrafts.length}）` : ""}
+            </s-button>
+            <s-button
               variant="primary"
               tone="critical"
               disabled={!publishEnabled || isBatchBusy || draftCount === 0}
               {...(isBatchPublishing ? { loading: true } : {})}
               onClick={startBatchPublish}
             >
-              一键发布到店铺
+              一键发布到店铺{draftCount ? `（${draftCount}）` : ""}
             </s-button>
-          </s-grid>
+          </s-stack>
+          <s-text color="subdued">
+            {generatedCount === 0
+              ? "先识别并生成 Alt Text 草稿，发布按钮随后可用。"
+              : draftCount === 0
+                ? "草稿已生成；需要审核的图片请在图片卡片中确认后加入批量发布。"
+                : `已有 ${draftCount} 条草稿可批量发布；修改过的草稿需重新确认。`}
+          </s-text>
 
           {recognizeFetcher.data?.operation === "recognize-products" ? (
             recognizeFetcher.data.error ? (
@@ -982,6 +1251,20 @@ export default function Index() {
         </s-stack>
       </s-section>
 
+      <s-section heading="无需 Alt Text 的图片">
+        <s-stack direction="block" gap="small">
+          <s-paragraph>这些图片只从本应用的待处理队列移除，Shopify 原图和商品仍保留。当前队列跳过 {skippedIgnored} 张。</s-paragraph>
+          <s-button variant="tertiary" onClick={() => setShowIgnored(!showIgnored)}>{showIgnored ? "收起" : `查看已忽略（${ignored.length}）`}</s-button>
+          {restoreFetcher.data?.error ? <s-banner tone="critical">{restoreFetcher.data.error}</s-banner> : null}
+          {showIgnored ? ignored.length ? ignored.map((entry) => (
+            <s-stack key={entry.imageId} direction="inline" gap="small" alignItems="center">
+              <s-text>{entry.filename}</s-text>
+              <s-button variant="tertiary" disabled={restoreFetcher.state !== "idle"} onClick={() => restoreFetcher.submit({ intent: "restore-image", imageId: entry.imageId }, { method: "POST" })}>恢复到待处理队列</s-button>
+            </s-stack>
+          )) : <s-paragraph>暂无已忽略图片</s-paragraph> : null}
+        </s-stack>
+      </s-section>
+
       {filteredImages.length ? (
         <s-stack direction="block" gap="base">
           {filteredImages.map((image) => (
@@ -993,6 +1276,13 @@ export default function Index() {
               batchResult={batchResults.get(image.id)}
               batchDraftResult={batchDrafts.get(image.id)}
               batchPublishResult={batchPublished.get(image.id)}
+              batchDraftEdited={draftOverrides.has(image.id)}
+              approvedForBatch={approvedDraftIds.has(image.id)}
+              manualProductFamily={productCorrections.get(image.id) || ""}
+              isBatchGenerating={isBatchGenerating}
+              onDraftEdit={onDraftEdit}
+              onToggleBatchApproval={onToggleBatchApproval}
+              onProductCorrection={onProductCorrection}
             />
           ))}
         </s-stack>

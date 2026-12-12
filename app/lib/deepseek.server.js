@@ -1,8 +1,10 @@
 import OpenAI from "openai";
+import { ALT_TEXT_MIN_LENGTH, ALT_TEXT_MAX_LENGTH, isAltTextLengthValid } from "./alt-text-validation.js";
+import { containsConflictingCategory } from "./product-name.js";
+
+export { isAltTextLengthValid } from "./alt-text-validation.js";
 
 const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
-const ALT_TEXT_MIN_LENGTH = 40;
-const ALT_TEXT_MAX_LENGTH = 125;
 
 const ALT_TEXT_FORMAT = {
   type: "json_schema",
@@ -17,17 +19,16 @@ const ALT_TEXT_FORMAT = {
       },
       detectedSubject: { type: "string" },
       keywordApplied: { type: "boolean" },
+      selectedKeyword: { type: "string" },
       warning: { type: "string" },
+      imageType: { type: "string", enum: ["product_main", "lifestyle", "detail", "installation", "specification", "promo", "comparison", "unknown"] },
+      confidence: { type: "string", enum: ["high", "medium", "low"] },
+      visualConflict: { type: "boolean" },
     },
-    required: ["altText", "detectedSubject", "keywordApplied", "warning"],
+    required: ["altText", "detectedSubject", "keywordApplied", "selectedKeyword", "warning", "imageType", "confidence", "visualConflict"],
     additionalProperties: false,
   },
 };
-
-export function isAltTextLengthValid(value) {
-  const length = String(value || "").trim().length;
-  return length >= ALT_TEXT_MIN_LENGTH && length <= ALT_TEXT_MAX_LENGTH;
-}
 
 function normalizeComparisonText(value) {
   return String(value || "").trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
@@ -47,7 +48,7 @@ function parseDraftResponse(response) {
   }
 }
 
-async function repairDraftConstraints(client, model, draft, productName, keyword) {
+async function repairDraftConstraints(client, model, draft, productName, keyword, manualProductFamily) {
   const response = await client.responses.create({
     model,
     reasoning: { effort: "none" },
@@ -55,7 +56,10 @@ async function repairDraftConstraints(client, model, draft, productName, keyword
     instructions: `
 Rewrite the supplied ecommerce image alt text to be between 40 and 125 characters including spaces.
 Preserve only facts already present in the supplied draft and detected subject.
-If confirmedProductName is not empty, include that exact product name in altText.
+Preserve imageType, confidence and visualConflict from the supplied draft.
+Preserve selectedKeyword only if it appears naturally in the rewritten alt text.
+If confirmedProductName is not empty and visualConflict is false, include that exact product name in altText.
+If manualProductFamily is provided, it is an authoritative human correction. Replace any mistaken product category with confirmedProductName, remove conflicting category names, and preserve the other visible details.
 Do not add specifications, promotional language, or new visual details.
 Use the preferred keyword at most once and only if the supplied result already supports it.
 Return one natural English sentence fragment.
@@ -63,6 +67,7 @@ Return one natural English sentence fragment.
     input: JSON.stringify({
       confirmedProductName: productName,
       preferredKeyword: keyword,
+      manualProductFamily,
       invalidDraft: draft,
     }),
     text: { format: ALT_TEXT_FORMAT },
@@ -89,8 +94,11 @@ export function validateShopifyImageUrl(imageUrl) {
 export async function generateAltTextDraft({
   imageUrl,
   keyword = "",
+  keywordCandidates = [],
   productName = "",
   currentAltText = "",
+  productContext = null,
+  manualProductFamily = "",
   apiKey = process.env.DEEPSEEK_API_KEY,
   model = process.env.DEEPSEEK_MODEL || "deepseek-flash",
 }) {
@@ -112,13 +120,20 @@ export async function generateAltTextDraft({
 You write accessible English alt text for Fogatti ecommerce product images.
 
 Rules:
+- First classify the image as product_main, lifestyle, detail, installation, specification, promo, comparison, or unknown.
+- Use the image type to choose the content: main product and visible angle/color; product in its setting; visible component/function; installation location or connection; visible diagram/specification; main promotional scene; or visible comparison.
+- Shopify productContext is the source of truth for product identity. Do not infer a different model from visual similarity.
+- For an unlinked image, manualProductFamily is a human correction and overrides earlier vision classification. Use confirmedProductName for this category and do not call it a different product type.
+- Set visualConflict true when visible product text or appearance clearly contradicts productContext. Do not force a conflicting product name into altText.
+- Choose at most one phrase from keywordCandidates, using product family, product page, and image type. A phrase is optional and must describe visible content accurately. For installation or detail images, a generic product keyword may be less useful than the actual visible feature.
+- Set selectedKeyword to the exact chosen phrase, or empty string if none. Set keywordApplied true only when the phrase actually appears in altText.
 - Describe only what is visibly present in the image.
 - Write one natural sentence fragment, not a list of keywords.
 - Do not begin with "image of", "photo of", or "picture of".
 - Do not invent specifications, model numbers, colors, materials, or use cases.
 - Do not transcribe promotional copy or say that the image "shows text".
 - For a split promotional graphic, summarize the visible product and scene in one concise phrase.
-- If confirmedProductName is provided, include that exact product name in the alt text. Do not replace it with a generic product term.
+- If confirmedProductName is provided and either manualProductFamily is provided or visualConflict is false, include that exact product name in the alt text. Do not replace it with a generic product term.
 - Use the preferred SEO keyword at most once and only when it matches the visible image.
 - Do not combine keyword synonyms or use promotional language.
 - The alt text must be between 40 and 125 characters, including spaces.
@@ -134,7 +149,10 @@ Rules:
             text: JSON.stringify({
               confirmedProductName: productName,
               preferredKeyword: keyword,
+              keywordCandidates: [keyword, ...keywordCandidates].filter(Boolean).slice(0, 9),
               currentAltText,
+              productContext,
+              manualProductFamily,
             }),
           },
           {
@@ -153,23 +171,35 @@ Rules:
   let result = parseDraftResponse(response);
   if (
     !isAltTextLengthValid(result.altText) ||
-    !includesConfirmedProductName(result.altText, productName)
+    ((manualProductFamily || !result.visualConflict) && !includesConfirmedProductName(result.altText, productName)) ||
+    containsConflictingCategory(result.altText, manualProductFamily)
   ) {
-    result = await repairDraftConstraints(client, model, result, productName, keyword);
+    result = await repairDraftConstraints(client, model, result, productName, keyword, manualProductFamily);
   }
 
   const altText = result.altText?.trim();
   if (!isAltTextLengthValid(altText)) {
     throw new Error("DeepSeek 自动压缩后仍不符合 40–125 字符限制，请重新生成。");
   }
-  if (!includesConfirmedProductName(altText, productName)) {
+  if ((manualProductFamily || !result.visualConflict) && !includesConfirmedProductName(altText, productName)) {
     throw new Error("DeepSeek 自动改写后仍未包含已确认的产品名称，请重新生成。");
   }
+  if (containsConflictingCategory(altText, manualProductFamily)) {
+    throw new Error("草稿仍包含与人工修正类别冲突的产品名称，请手工修改或重新生成。");
+  }
+
+  const allowedKeywords = [keyword, ...keywordCandidates].map((value) => String(value || "").trim()).filter(Boolean);
+  const selectedKeyword = allowedKeywords.find((value) => value.toLowerCase() === String(result.selectedKeyword || "").trim().toLowerCase()) || "";
+  const keywordApplied = Boolean(selectedKeyword && altText.toLowerCase().includes(selectedKeyword.toLowerCase()));
 
   return {
     altText,
     detectedSubject: String(result.detectedSubject || "").trim(),
-    keywordApplied: Boolean(result.keywordApplied),
+    keywordApplied,
+    selectedKeyword: keywordApplied ? selectedKeyword : "",
     warning: String(result.warning || "").trim(),
+    imageType: result.imageType || "unknown",
+    confidence: result.confidence || "low",
+    visualConflict: Boolean(result.visualConflict),
   };
 }

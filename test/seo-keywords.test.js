@@ -2,24 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   getRecommendedSeoKeyword,
+  keywordCandidates,
   selectSeoKeyword,
 } from "../app/lib/seo-keywords.js";
 
-test("recommends a controlled SEO keyword for each product family", () => {
-  assert.equal(
-    getRecommendedSeoKeyword("rv_air_conditioner"),
-    "Fogatti RV air conditioner",
-  );
-  assert.equal(
-    getRecommendedSeoKeyword("rv_tankless_water_heater"),
-    "Fogatti RV tankless water heater",
-  );
-  assert.equal(
-    getRecommendedSeoKeyword("rv_stove_oven"),
-    "Fogatti RV stove and oven",
-  );
-  assert.equal(getRecommendedSeoKeyword("rv_range_hood"), "Fogatti RV range hood");
-  assert.equal(getRecommendedSeoKeyword("rv_furnace"), "Fogatti RV furnace");
+test("ranks imported keywords and avoids unsupported product specifics", () => {
+  assert.equal(getRecommendedSeoKeyword("rv_air_conditioner"), "rv ac unit");
+  const product = { family: "rv_air_conditioner", handle: "fogatti-rv-windows-air-conditioner", title: "Fogatti RV Windows Air Conditioner" };
+  const candidates = keywordCandidates({ product });
+  assert.equal(candidates[0].keyword, "rv window ac");
+  assert.ok(candidates.every((entry) => !/rooftop|roof ac/.test(entry.keyword)));
+  assert.equal(keywordCandidates({ product, imageType: "promo" }).length, 0);
 });
 
 test("does not invent a keyword for an unknown product family", () => {
